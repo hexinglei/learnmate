@@ -423,3 +423,108 @@ pre.raw {
   color: var(--warn);
   font-weight: 700;
 }
+
+/* ── 复习卡 / 教学正文 ── */
+
+.reveal {
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(110, 231, 168, 0.08);
+  border: 1px solid var(--accent-dim);
+  color: var(--accent);
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 16px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.markdown {
+  font-size: 15px;
+  line-height: 1.7;
+  color: var(--fg);
+  word-break: break-word;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3 {
+  font-size: 15px;
+  margin: 18px 0 8px;
+  color: var(--fg);
+}
+
+.markdown h1:first-child,
+.markdown h2:first-child,
+.markdown h3:first-child {
+  margin-top: 0;
+}
+
+.markdown p {
+  margin: 0 0 10px;
+  color: var(--fg-dim);
+}
+
+.markdown ul,
+.markdown ol {
+  margin: 0 0 10px;
+  padding-left: 20px;
+  color: var(--fg-dim);
+}
+
+.markdown li {
+  margin-bottom: 5px;
+}
+
+.markdown code {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 13.5px;
+  background: var(--bg-elev2);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 1px 5px;
+  color: var(--accent);
+}
+
+.markdown pre {
+  background: #0a0c0f;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  overflow-x: auto;
+}
+
+.markdown pre code {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--fg-dim);
+}
+
+.markdown blockquote {
+  margin: 0 0 10px;
+  padding-left: 12px;
+  border-left: 2px solid var(--accent-dim);
+  color: var(--fg-faint);
+}
+
+.markdown strong {
+  color: var(--fg);
+}
+
+.markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.markdown th,
+.markdown td {
+  border: 1px solid var(--line);
+  padding: 6px 8px;
+  text-align: left;
+}
+
+.markdown th {
+  background: var(--bg-elev2);
+}

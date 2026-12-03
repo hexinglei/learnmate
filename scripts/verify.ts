@@ -7,6 +7,7 @@
  */
 import { buildWeek } from '../src/lib/plan'
 import { buildAssessment, decideLevel } from '../src/lib/assess'
+import { applyGrade, cardsForUnit } from '../src/lib/srs'
 import { UNIT_BY_ID, UNIT_SEEDS, cefrRank } from '../src/content/units'
 
 let fail = 0
@@ -155,6 +156,44 @@ check(
     { cefr: 'B2', correct: 2, total: 4 },
   ]) === 'B1',
 )
+
+console.log('== SRS 调度 ==')
+const unit0 = UNIT_SEEDS[0]
+const fresh = cardsForUnit(unit0, 0)
+check('每个句式生成一张卡', fresh.length === unit0.items.length, fresh.length)
+check(
+  '卡片 id 稳定且带单元前缀',
+  fresh.every((c) => c.id.startsWith(`c-${unit0.id}-`)),
+)
+check('新卡立即可复习', fresh.every((c) => c.due === 0))
+
+const t0 = 1_700_000_000_000
+const base = { ...fresh[0], due: t0, interval: 0, ease: 2.5, reps: 0, lapses: 0 }
+
+const g1 = applyGrade(base, 'good', t0)
+check('good 首次 -> 1 天', g1.interval === 1 && g1.reps === 1, g1.interval)
+check('good 首次 due 正确', g1.due === t0 + 86_400_000)
+
+const g2 = applyGrade(g1, 'good', t0)
+check('good 第二次按 ease 放大', g2.interval === Math.round(1 * 2.5), g2.interval)
+
+const e1 = applyGrade(base, 'easy', t0)
+check('easy 提高 ease', e1.ease > base.ease, e1.ease)
+check('easy 间隔不小于 good', e1.interval >= g1.interval, [e1.interval, g1.interval])
+
+const a1 = applyGrade(base, 'again', t0)
+check('again 重置 reps', a1.reps === 0)
+check('again 累计 lapses', a1.lapses === 1)
+check('again 十分钟后再来', a1.due === t0 + 600_000)
+check('again 降低 ease', a1.ease < base.ease)
+
+let down = base
+for (let i = 0; i < 12; i++) down = applyGrade(down, 'again', t0)
+check('ease 有下限 1.3', down.ease >= 1.3, down.ease)
+
+let up = base
+for (let i = 0; i < 12; i++) up = applyGrade(up, 'easy', t0)
+check('ease 有上限 3.0', up.ease <= 3.0, up.ease)
 
 console.log(fail === 0 ? '\n全部通过' : `\n失败 ${fail} 项`)
 if (fail > 0) throw new Error(`assertions failed: ${fail}`)

@@ -122,9 +122,9 @@ export default function Today() {
               )
             })}
             <div style={{ marginTop: 14 }}>
-              <button className="btn block" disabled>
-                开始上课（M3 实现中）
-              </button>
+              <Link to="/lesson" className="btn block" style={{ textDecoration: 'none' }}>
+                开始今天的课
+              </Link>
             </div>
           </>
         )}
