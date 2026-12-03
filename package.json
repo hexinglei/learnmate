@@ -1,0 +1,34 @@
+{
+  "name": "learnmate",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@11.7.0",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "vite build",
+    "build:check": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "typecheck": "tsc --noEmit",
+    "verify": "node scripts/verify.mjs",
+    "deploy": "pnpm build && pnpm dlx wrangler pages deploy dist --project-name learnmate",
+    "icons": "python scripts/gen-icons.py"
+  },
+  "dependencies": {
+    "dexie": "^4.4.7",
+    "dexie-react-hooks": "^4.4.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "react-router-dom": "^7.18.7",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@typescript/typescript-win32-x64": "7.0.2",
+    "@vitejs/plugin-react": "^6.3.0",
+    "typescript": "7.0.2",
+    "vite": "^8.4.0"
+  }
+}

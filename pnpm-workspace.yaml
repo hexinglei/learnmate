@@ -1,0 +1,15 @@
+packages:
+  - '.'
+
+# 不在这里放行任何安装脚本。
+# 部署用的 wrangler 走 `pnpm dlx`（见 package.json 的 deploy 脚本），
+# 不进入项目依赖，日常 pnpm install 保持干净、不需要跑 postinstall。
+allowBuilds:
+  esbuild: false
+  workerd: false
+
+# 必须是 hoisted：Vite 8 依赖 rolldown / picomatch / lightningcss 等，
+# 在 pnpm 默认的 isolated 布局下，Node 从 junction 路径向上只查 node_modules 根，
+# 不会进 .pnpm/node_modules，导致 ERR_MODULE_NOT_FOUND。
+# pnpm 11 不认 .npmrc 里的 node-linker，此项须写在这里。
+nodeLinker: hoisted
