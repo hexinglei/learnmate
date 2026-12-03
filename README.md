@@ -134,7 +134,7 @@ pnpm deploy                  # = pnpm build + wrangler pages deploy dist
 |---|---|---|
 | `vite-plugin-pwa`（Workbox） | 手写 `public/sw.js` | vite-plugin-pwa 2.0 的 Workbox 依赖树在本机 pnpm 环境中解析出错（`path-scurry` 要 `lru-cache@11`，被提升成 `@5`）。我们只需要「缓存同源静态资源、永不碰 API」，手写 60 行更可控、更好调试 |
 | Tailwind CSS | 手写 CSS（`src/styles.css`） | 样式量小，且需要精确控制 iOS 安全区与 `font-size: 16px` 防缩放，手写更直接。后续若无必要不再引入 |
-| TypeScript 5 | TypeScript 7.0.2 + 显式平台包 | 当前 `latest` 已是 TS 7（原生二进制）。平台包 `@typescript/typescript-win32-x64` 需显式安装，否则 pnpm 不拉可选依赖 |
+| TypeScript 5 | TypeScript 7.0.2 + 平台包放 `optionalDependencies` | 当前 `latest` 已是 TS 7（原生二进制），它按平台分包。放进 `optionalDependencies` 后：Windows 装上 win32 包，Linux 因 `os` 字段自动跳过并回落到自己的 linux 包——**这样 CI 和本机都能装**。放在 `devDependencies` 里会让 Linux 构建机在 install 阶段报平台不匹配 |
 | — | `rolldown` 显式声明为 devDependency | Vite 8 用 rolldown 打包，pnpm 的软链接布局下 Node 的 ESM 解析到不了它 |
 | — | **必须用 hoisted 布局**（见 `pnpm-workspace.yaml`） | pnpm 默认 isolated 布局下，Node 从 junction 路径向上只查 `node_modules` 根，不进 `.pnpm/node_modules`，Vite 8 的 `rolldown` / `picomatch` / `lightningcss` 全部 `ERR_MODULE_NOT_FOUND`。pnpm 11 不认 `.npmrc` 的 `node-linker`，只能写在 `pnpm-workspace.yaml` 里 |
 | — | `.npmrc` 保持为空（只有注释） | 不要覆盖 registry：本机走的是可用的内网镜像，改成官方源反而可能装不上 |
