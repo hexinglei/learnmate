@@ -1,79 +1,98 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { putProfile, type GoalKind } from '../lib/db'
-
-const GOALS: { kind: GoalKind; title: string; desc: string }[] = [
-  { kind: 'work_daily', title: '工作 + 日常交流', desc: '站会、review、和同事闲聊' },
-  { kind: 'exam', title: '标准化考试', desc: '考研 / 四六级 / 雅思（v1 未内置考纲）' },
-  { kind: 'travel', title: '出国旅游', desc: '问路、点餐、应急' },
-  { kind: 'general', title: '没想那么细', desc: '先把能开口练起来' },
-]
-
-const MINUTES = [
-  { v: 20, label: '20 分钟', desc: '一个单元 + 短作业，最小可用档' },
-  { v: 30, label: '30 分钟', desc: '推荐：一个单元完整走完' },
-  { v: 45, label: '45 分钟', desc: '能排两个单元，留出复盘' },
-]
-
-const LEVELS = [
-  { v: 'A1', label: '完全零基础', desc: '基本没学过，或只认得零散单词' },
-  { v: 'A2', label: '学过，很久没用', desc: '看着眼熟，一开口就卡' },
-  { v: 'B1', label: '能看懂，不敢说', desc: '读文档没问题，口语短句为主' },
-  { v: 'B2', label: '能交流，不够地道', desc: '意思能表达，但听着不像母语者' },
-]
+import { newId, putTrack } from '../lib/db'
+import { SUBJECTS } from '../subjects'
+import type { SubjectPack } from '../subjects/types'
 
 export default function Setup() {
   const nav = useNavigate()
+  const [pack, setPack] = useState<SubjectPack | null>(null)
   const [step, setStep] = useState(0)
-  const [goalKind, setGoalKind] = useState<GoalKind>('work_daily')
+  const [goalKind, setGoalKind] = useState('')
   const [goalText, setGoalText] = useState('')
   const [deadline, setDeadline] = useState('')
   const [acceptance, setAcceptance] = useState('')
   const [dailyMinutes, setDailyMinutes] = useState(30)
-  const [cefrSelf, setCefrSelf] = useState('A2')
+  const [level, setLevel] = useState('')
   const [saving, setSaving] = useState(false)
 
+  const pickSubject = (p: SubjectPack) => {
+    setPack(p)
+    setGoalKind(p.goals[0]?.kind ?? 'general')
+    setDailyMinutes(p.defaultMinutes)
+    setLevel(p.levels[0]?.id ?? '')
+    setStep(1)
+  }
+
   const finish = async () => {
+    if (!pack) return
     setSaving(true)
     try {
-      await putProfile({
+      const id = newId(`t-${pack.id}`)
+      await putTrack({
+        id,
+        subjectId: pack.id,
         goalKind,
         goalText:
           goalText.trim() ||
-          GOALS.find((g) => g.kind === goalKind)?.title ||
-          '工作与日常英语',
-        deadline: deadline || undefined,
+          pack.goals.find((g) => g.kind === goalKind)?.title ||
+          pack.name,
         acceptance: acceptance.trim() || undefined,
+        deadline: deadline || undefined,
         dailyMinutes,
-        cefrSelf,
+        levelMeasured: level,
+        levelCurrent: level,
+        status: 'active',
       })
-      nav('/assess')
+      nav(`/lesson/${id}`)
     } finally {
       setSaving(false)
     }
   }
 
-  const canNext = step !== 0 || true
+  if (!pack) {
+    return (
+      <main className="screen">
+        <div className="topbar">
+          <h1>新学习线</h1>
+          <span className="sub">选科目</span>
+        </div>
+        <p className="hint" style={{ marginBottom: 12 }}>
+          每条学习线独立计算预算、进度和错题画像，可以同时开多条。
+        </p>
+        {SUBJECTS.map((s) => (
+          <button key={s.id} className="option" onClick={() => pickSubject(s)}>
+            <span className="opt-title">{s.name}</span>
+            <span className="opt-desc">
+              {s.tagline} · {s.units.length} 个单元 · {s.levels.length} 个档位
+            </span>
+          </button>
+        ))}
+      </main>
+    )
+  }
+
+  const steps = 4
 
   return (
     <main className="screen">
       <div className="topbar">
-        <h1>建档</h1>
+        <h1>{pack.name}</h1>
         <span className="sub">
-          {step + 1} / 4
+          {step} / {steps}
         </span>
       </div>
 
       <div className="bar" style={{ marginBottom: 18 }}>
-        <i style={{ width: `${((step + 1) / 4) * 100}%` }} />
+        <i style={{ width: `${(step / steps) * 100}%` }} />
       </div>
 
-      {step === 0 && (
+      {step === 1 && (
         <>
           <p className="hint" style={{ marginBottom: 12 }}>
-            目标越具体，后面的课越准。“学好英语”没法排课，“能在站会上说清我卡在哪”可以。
+            目标越具体，课越准。
           </p>
-          {GOALS.map((g) => (
+          {pack.goals.map((g) => (
             <button
               key={g.kind}
               className={`option ${goalKind === g.kind ? 'on' : ''}`}
@@ -87,7 +106,7 @@ export default function Setup() {
             <label htmlFor="gt">用一句话说你的目标（可留空）</label>
             <input
               id="gt"
-              placeholder="例：能在 code review 里说清我的理由"
+              placeholder="例：能独立设计一次代码模型选型评测"
               value={goalText}
               onChange={(e) => setGoalText(e.target.value)}
             />
@@ -95,10 +114,10 @@ export default function Setup() {
         </>
       )}
 
-      {step === 1 && (
+      {step === 2 && (
         <>
           <p className="hint" style={{ marginBottom: 12 }}>
-            这一步是把目标变成**可验收**的东西。不用都能填。
+            把目标变成可验收的东西，都可以留空。
           </p>
           <div className="field">
             <label htmlFor="dl">希望什么时候达到（可选）</label>
@@ -113,7 +132,7 @@ export default function Setup() {
             <label htmlFor="ac">怎么算学会了（一句话）</label>
             <input
               id="ac"
-              placeholder="例：不看稿子完成一次 2 分钟的项目汇报"
+              placeholder="例：能指着一份评测报告说出它三条不可信的理由"
               value={acceptance}
               onChange={(e) => setAcceptance(e.target.value)}
             />
@@ -121,55 +140,57 @@ export default function Setup() {
         </>
       )}
 
-      {step === 2 && (
+      {step === 3 && (
         <>
           <p className="hint" style={{ marginBottom: 12 }}>
-            老实填。填 45 分钟但每天只做 10 分钟，会直接变成欠账。
+            老实填。填多了会变成欠账。
           </p>
-          {MINUTES.map((m) => (
+          {pack.minuteOptions.map((m) => (
             <button
-              key={m.v}
-              className={`option ${dailyMinutes === m.v ? 'on' : ''}`}
-              onClick={() => setDailyMinutes(m.v)}
+              key={m}
+              className={`option ${dailyMinutes === m ? 'on' : ''}`}
+              onClick={() => setDailyMinutes(m)}
             >
-              <span className="opt-title">{m.label}</span>
-              <span className="opt-desc">{m.desc}</span>
+              <span className="opt-title">{m} 分钟</span>
+              <span className="opt-desc">
+                {m <= 20 ? '一个单元 + 短作业' : m <= 30 ? '一个单元完整走完' : '一到两个单元'}
+              </span>
             </button>
           ))}
         </>
       )}
 
-      {step === 3 && (
+      {step === 4 && (
         <>
           <p className="hint" style={{ marginBottom: 12 }}>
-            自评只用来定起点。下一步有 4–12 道题实测，以实测为准。
+            自评只定起点，进课后有摸底实测，以实测为准。
           </p>
-          {LEVELS.map((l) => (
+          {pack.levels.map((l) => (
             <button
-              key={l.v}
-              className={`option ${cefrSelf === l.v ? 'on' : ''}`}
-              onClick={() => setCefrSelf(l.v)}
+              key={l.id}
+              className={`option ${level === l.id ? 'on' : ''}`}
+              onClick={() => setLevel(l.id)}
             >
               <span className="opt-title">{l.label}</span>
-              <span className="opt-desc">{l.desc}</span>
+              <span className="opt-desc">{l.blurb}</span>
             </button>
           ))}
         </>
       )}
 
       <div className="row" style={{ marginTop: 20 }}>
-        {step > 0 && (
+        {step > 1 && (
           <button className="btn ghost" onClick={() => setStep(step - 1)}>
             上一步
           </button>
         )}
-        {step < 3 ? (
-          <button className="btn" onClick={() => setStep(step + 1)} disabled={!canNext}>
+        {step < steps ? (
+          <button className="btn" onClick={() => setStep(step + 1)}>
             下一步
           </button>
         ) : (
           <button className="btn" onClick={() => void finish()} disabled={saving}>
-            {saving ? '保存中…' : '开始摸底'}
+            {saving ? '创建中…' : '创建学习线'}
           </button>
         )}
       </div>

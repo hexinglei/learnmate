@@ -1,134 +1,148 @@
-import { useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import type { Attempt } from '../lib/db'
-import type { Cefr } from '../content/units'
-import { getProfile, putProfile, todayKey } from '../lib/db'
-import { buildAssessment, decideLevel, LEVEL_LABEL } from '../lib/assess'
-import { newId, recordAttempts } from '../lib/progress'
+import { useEffect, useMemo, useState } from 'react'
+import { useNavigate, useParams } from 'react-router-dom'
+import { getTrack, newId, putTrack, todayKey, type Attempt, type Track } from '../lib/db'
+import { getSubject } from '../subjects'
+import { buildQuiz, decideLevel, type QuizQuestion, type SubjectPack } from '../subjects/types'
+import { recordAttempts } from '../lib/progress'
 
 interface Logged {
-  questionId: string
-  unitId: string
-  prompt: string
+  q: QuizQuestion
   chosen: string
-  ref: string
   ok: boolean
-  tags: string[]
-  note: string
 }
 
 export default function Assess() {
+  const { trackId = '' } = useParams()
   const nav = useNavigate()
+  const [track, setTrack] = useState<Track | null | undefined>(undefined)
+
+  useEffect(() => {
+    void (async () => setTrack((await getTrack(trackId)) ?? null))()
+  }, [trackId])
+
+  const pack = track ? getSubject(track.subjectId) : undefined
 
   const stages = useMemo(() => {
-    const all = buildAssessment(4)
-    const levels: Cefr[] = ['A2', 'B1', 'B2']
-    return levels.map((lv) => all.filter((q) => q.cefr === lv)).filter((s) => s.length > 0)
-  }, [])
+    if (!pack) return [] as QuizQuestion[][]
+    const all = buildQuiz(pack, pack.quizPerStage)
+    return pack.levels
+      .slice()
+      .sort((a, b) => a.rank - b.rank)
+      .map((lv) => all.filter((q) => q.level === lv.id))
+      .filter((s) => s.length > 0)
+  }, [pack])
 
-  const [stageIdx, setStageIdx] = useState(0)
+  const [idx, setIdx] = useState(0)
   const [qIdx, setQIdx] = useState(0)
   const [chosen, setChosen] = useState<number | null>(null)
   const [log, setLog] = useState<Logged[]>([])
-  const [stageResults, setStageResults] = useState<
-    { cefr: Cefr; correct: number; total: number }[]
-  >([])
+  const [results, setResults] = useState<{ level: string; correct: number; total: number }[]>([])
   const [busy, setBusy] = useState(false)
 
-  const stage = stages[stageIdx]
+  const stage = stages[idx]
   const q = stage?.[qIdx]
-  const totalQuestions = stages.reduce((s, x) => s + x.length, 0)
 
-  const finish = async (results: { cefr: Cefr; correct: number; total: number }[], finalLog: Logged[]) => {
+  const finish = async (
+    finalResults: { level: string; correct: number; total: number }[],
+    finalLog: Logged[],
+    p: SubjectPack,
+  ) => {
+    if (!track) return
     setBusy(true)
     try {
-      const level = decideLevel(results)
-      await putProfile({ cefrMeasured: level, cefrCurrent: level })
+      const level = decideLevel(p, finalResults)
+      await putTrack({ id: track.id, levelMeasured: level, levelCurrent: level })
 
-      const date = todayKey()
       const attempts: Attempt[] = finalLog.map((l) => ({
         id: newId('a'),
-        date,
-        unitId: l.unitId,
+        trackId: track.id,
+        date: todayKey(),
+        unitId: l.q.unitId,
         type: 'choice',
-        prompt: l.prompt,
+        prompt: l.q.prompt,
         answer: l.chosen,
         score: l.ok ? 1 : 0,
         verdict: l.ok ? 'ok' : 'bad',
-        errorTags: l.ok ? [] : l.tags,
-        feedback: l.note,
-        refAnswer: l.ref,
+        errorTags: l.ok ? [] : l.q.tags,
+        feedback: l.q.note,
+        refAnswer: l.q.options[l.q.answerIndex],
       }))
       await recordAttempts(attempts)
-      nav('/plan')
+      nav(`/lesson/${track.id}`, { replace: true })
     } finally {
       setBusy(false)
     }
   }
 
-  const advance = (nextLog: Logged[], results: { cefr: Cefr; correct: number; total: number }[]) => {
-    const current = stage
-    if (qIdx + 1 < current.length) {
+  const advance = (
+    nextLog: Logged[],
+    nextResults: { level: string; correct: number; total: number }[],
+    p: SubjectPack,
+  ) => {
+    const cur = stages[idx]
+    if (qIdx + 1 < cur.length) {
       setQIdx(qIdx + 1)
       setChosen(null)
       return
     }
-    // 本段结束，判断是否继续
-    const result = results[results.length - 1]
-    const passed = result.correct * 2 >= result.total
-    const isLast = stageIdx >= stages.length - 1
+    const last = nextResults[nextResults.length - 1]
+    const passed = last && last.correct * 2 >= last.total
+    const isLast = idx >= stages.length - 1
     if (!passed || isLast) {
-      void finish(results, nextLog)
+      void finish(nextResults, nextLog, p)
       return
     }
-    setStageIdx(stageIdx + 1)
+    setIdx(idx + 1)
     setQIdx(0)
     setChosen(null)
   }
 
-  const pick = (idx: number) => {
-    if (chosen !== null || busy || !q) return
-    setChosen(idx)
-    const ok = idx === q.answerIndex
-    const entry: Logged = {
-      questionId: q.id,
-      unitId: q.unitId,
-      prompt: q.prompt,
-      chosen: q.options[idx],
-      ref: q.options[q.answerIndex],
-      ok,
-      tags: q.tags,
-      note: q.note,
-    }
-    const nextLog = [...log, entry]
+  const pick = (i: number) => {
+    if (chosen !== null || busy || !q || !pack) return
+    setChosen(i)
+    const ok = i === q.answerIndex
+    const nextLog = [...log, { q, chosen: q.options[i], ok }]
 
-    const prev = stageResults.find((s) => s.cefr === stage[0].cefr)
+    const levelId = stages[idx][0].level
+    const prev = results.find((r) => r.level === levelId)
     const nextResults = prev
-      ? stageResults.map((s) =>
-          s.cefr === prev.cefr
-            ? { ...s, correct: s.correct + (ok ? 1 : 0) }
-            : s,
-        )
-      : [
-          ...stageResults,
-          { cefr: stage[0].cefr, correct: ok ? 1 : 0, total: stage.length },
-        ]
+      ? results.map((r) => (r.level === levelId ? { ...r, correct: r.correct + (ok ? 1 : 0) } : r))
+      : [...results, { level: levelId, correct: ok ? 1 : 0, total: stages[idx].length }]
 
     setLog(nextLog)
-    setStageResults(nextResults)
-    window.setTimeout(() => advance(nextLog, nextResults), 240)
+    setResults(nextResults)
+    window.setTimeout(() => advance(nextLog, nextResults, pack), 240)
   }
 
-  const skipWithSelf = async () => {
+  const skip = async () => {
+    if (!track) return
     setBusy(true)
     try {
-      const p = await getProfile()
-      const level = p?.cefrSelf ?? 'A2'
-      await putProfile({ cefrMeasured: level, cefrCurrent: level })
-      nav('/plan')
+      const lv = track.levelMeasured ?? pack?.levels[0]?.id ?? ''
+      await putTrack({ id: track.id, levelMeasured: lv, levelCurrent: lv })
+      nav(`/lesson/${track.id}`, { replace: true })
     } finally {
       setBusy(false)
     }
+  }
+
+  if (track === undefined) {
+    return (
+      <main className="screen">
+        <p className="hint">读取中…</p>
+      </main>
+    )
+  }
+
+  if (!track || !pack) {
+    return (
+      <main className="screen">
+        <div className="topbar">
+          <h1>摸底</h1>
+        </div>
+        <p className="hint">找不到这条学习线。</p>
+      </main>
+    )
   }
 
   if (!q) {
@@ -137,21 +151,24 @@ export default function Assess() {
         <div className="topbar">
           <h1>摸底</h1>
         </div>
-        <p className="hint">题目生成失败。检查内容包是否为空。</p>
+        <p className="hint">题库为空。</p>
+        <button className="btn block" onClick={() => void skip()}>
+          跳过，用自评档位
+        </button>
       </main>
     )
   }
 
-  const stageLabel = stage[0].cefr
-  const answered = stageResults.reduce((s, x) => s + x.total, 0)
-  const progress = ((answered + qIdx) / Math.max(totalQuestions, 1)) * 100
+  const total = stages.reduce((s, x) => s + x.length, 0)
+  const done = results.reduce((s, x) => s + x.total, 0)
+  const progress = ((done + qIdx) / Math.max(total, 1)) * 100
 
   return (
     <main className="screen">
       <div className="topbar">
         <h1>摸底</h1>
         <span className="sub">
-          {stageLabel} · {qIdx + 1}/{stage.length}
+          {stage[0].level} · {qIdx + 1}/{stage.length}
         </span>
       </div>
 
@@ -160,38 +177,34 @@ export default function Assess() {
       </div>
 
       <p className="hint" style={{ marginBottom: 10 }}>
-        选最自然的那一句。这里只定起点，不算成绩。
+        选最准确的那一项。这里只定起点，不算成绩。
       </p>
 
       <section className="card">
-        <p style={{ color: 'var(--fg)', fontSize: 17, lineHeight: 1.5 }}>{q.prompt}</p>
+        <p style={{ color: 'var(--fg)', fontSize: 16, lineHeight: 1.55 }}>{q.prompt}</p>
         <p className="hint" style={{ marginTop: 8 }}>
-          里：{q.unitTitle}
+          出自：{q.unitTitle}
         </p>
       </section>
 
       {q.options.map((opt, i) => (
         <button
-          key={opt}
+          key={`${opt}-${i}`}
           className={`option ${chosen === i ? 'on' : ''}`}
           onClick={() => pick(i)}
           disabled={chosen !== null}
         >
-          <span className="opt-title" style={{ fontFamily: 'ui-monospace, monospace' }}>
+          <span className="opt-title" style={{ fontSize: 14, lineHeight: 1.5 }}>
             {opt}
           </span>
         </button>
       ))}
 
       <div style={{ marginTop: 22 }}>
-        <button className="btn ghost block" onClick={() => void skipWithSelf()} disabled={busy}>
-          跳过摸底，按自评档位生成计划
+        <button className="btn ghost block" onClick={() => void skip()} disabled={busy}>
+          跳过摸底，用自评档位
         </button>
       </div>
-
-      <p className="hint" style={{ marginTop: 12 }}>
-        {LEVEL_LABEL.B1}
-      </p>
     </main>
   )
 }

@@ -2,16 +2,15 @@ import { useEffect, useRef, useState } from 'react'
 import { db, getSettings, saveSettings, type Settings } from '../lib/db'
 
 const TABLES = [
-  'profile',
-  'settings',
-  'units',
-  'cards',
+  'tracks',
+  'unitProgress',
+  'studyLogs',
   'plans',
-  'sessions',
+  'cards',
   'attempts',
   'errorStats',
   'messages',
-  'ledger',
+  'settings',
   'kv',
 ] as const
 

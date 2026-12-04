@@ -1,5 +1,5 @@
 import { db, type Card } from './db'
-import { UNIT_BY_ID, type UnitSeed } from '../content/units'
+import { unitById, type SubjectPack, type UnitSeed } from '../subjects/types'
 
 export type Grade = 'again' | 'good' | 'easy'
 
@@ -7,13 +7,14 @@ const DAY = 86_400_000
 /** 「忘了」之后 10 分钟就再来一次 */
 const RELEARN_MS = 10 * 60 * 1000
 
-export function cardsForUnit(unit: UnitSeed, now = Date.now()): Card[] {
+export function cardsForUnit(trackId: string, unit: UnitSeed, now = Date.now()): Card[] {
   return unit.items.map((it, i) => ({
-    id: `c-${unit.id}-${i}`,
+    id: `${trackId}:${unit.id}:${i}`,
+    trackId,
     unitId: unit.id,
-    front: it.zh,
-    back: it.en,
-    note: [it.note, it.wrong ? `常见错法：${it.wrong}` : ''].filter(Boolean).join(' · '),
+    front: it.prompt,
+    back: it.answer,
+    note: [it.note, it.wrong ? `常见易错：${it.wrong}` : ''].filter(Boolean).join(' · '),
     source: unit.source,
     due: now,
     interval: 0,
@@ -24,12 +25,17 @@ export function cardsForUnit(unit: UnitSeed, now = Date.now()): Card[] {
 }
 
 /** 幂等：只补不存在的卡。教学前调用，保证当天教过的内容能进复习池。 */
-export async function ensureCards(unitIds: string[], now = Date.now()): Promise<number> {
+export async function ensureCards(
+  trackId: string,
+  unitIds: string[],
+  pack: SubjectPack,
+  now = Date.now(),
+): Promise<number> {
   let added = 0
   for (const id of unitIds) {
-    const unit = UNIT_BY_ID.get(id)
+    const unit = unitById(pack, id)
     if (!unit) continue
-    const draft = cardsForUnit(unit, now)
+    const draft = cardsForUnit(trackId, unit, now)
     const existing = await db.cards.bulkGet(draft.map((c) => c.id))
     const fresh = draft.filter((_, i) => !existing[i])
     if (fresh.length > 0) {
@@ -40,14 +46,16 @@ export async function ensureCards(unitIds: string[], now = Date.now()): Promise<
   return added
 }
 
-export async function dueCards(now = Date.now(), limit = 12): Promise<Card[]> {
-  const all = await db.cards.where('due').belowOrEqual(now).toArray()
-  return all.sort((a, b) => a.due - b.due).slice(0, limit)
+export async function dueCards(trackId: string, now = Date.now(), limit = 12): Promise<Card[]> {
+  const rows = await db.cards.where('due').belowOrEqual(now).toArray()
+  return rows
+    .filter((c) => c.trackId === trackId)
+    .sort((a, b) => a.due - b.due)
+    .slice(0, limit)
 }
 
 /**
- * SM-2 简化版。
- * 三档：again（忘了）/ good（想起来了）/ easy（太简单）。
+ * SM-2 简化版。三档：again（忘了）/ good（想起来了）/ easy（太简单）。
  * 关键取舍：easy 不只拉长间隔，还要提高 ease——否则"简单"的卡会反复出现。
  */
 export function applyGrade(card: Card, grade: Grade, now = Date.now()): Card {
@@ -67,8 +75,7 @@ export function applyGrade(card: Card, grade: Grade, now = Date.now()): Card {
     next.interval = next.reps === 1 ? 1 : Math.max(1, Math.round(card.interval * card.ease))
   } else {
     next.ease = Math.min(3.0, card.ease + 0.15)
-    next.interval =
-      next.reps === 1 ? 2 : Math.max(2, Math.round(card.interval * next.ease * 1.3))
+    next.interval = next.reps === 1 ? 2 : Math.max(2, Math.round(card.interval * next.ease * 1.3))
   }
   next.due = now + next.interval * DAY
   return next
@@ -78,14 +85,4 @@ export async function gradeCard(id: string, grade: Grade, now = Date.now()): Pro
   const card = await db.cards.get(id)
   if (!card) return
   await db.cards.put(applyGrade(card, grade, now))
-}
-
-export async function cardStats(): Promise<{ total: number; due: number; mastered: number }> {
-  const all = await db.cards.toArray()
-  const now = Date.now()
-  return {
-    total: all.length,
-    due: all.filter((c) => c.due <= now).length,
-    mastered: all.filter((c) => c.interval >= 21).length,
-  }
 }

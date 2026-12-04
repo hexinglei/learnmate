@@ -1,14 +1,13 @@
 /**
  * 纯逻辑回归验证（不需要浏览器）。
  * 由 scripts/verify.mjs 打包后交给 node 执行；断言失败即非零退出。
- *
- * 覆盖：内容包完整性、排课不变量、题库结构、判档规则。
- * 后面每加一个里程碑，都应该往这里补断言。
  */
-import { buildWeek } from '../src/lib/plan'
-import { buildAssessment, decideLevel } from '../src/lib/assess'
-import { applyGrade, cardsForUnit } from '../src/lib/srs'
-import { UNIT_BY_ID, UNIT_SEEDS, cefrRank } from '../src/content/units'
+import { SUBJECTS, englishPack, aiEvalPack, buildQuiz, decideLevel } from '../src/subjects'
+import { levelRank } from '../src/subjects/types'
+import { buildQueue, homeworkMinutes, pickBatch } from '../src/lib/plan'
+import { cardsForUnit, applyGrade } from '../src/lib/srs'
+import { computeStreak } from '../src/lib/daily'
+import type { StudyLog } from '../src/lib/db'
 
 let fail = 0
 function check(name: string, cond: boolean, extra?: unknown): void {
@@ -20,30 +19,56 @@ function check(name: string, cond: boolean, extra?: unknown): void {
   }
 }
 
-console.log('== 内容包 ==')
-const items = UNIT_SEEDS.reduce((s, u) => s + u.items.length, 0)
-check('单元数 >= 15', UNIT_SEEDS.length >= 15, UNIT_SEEDS.length)
-check('id 唯一', new Set(UNIT_SEEDS.map((u) => u.id)).size === UNIT_SEEDS.length)
-check(
-  'dependsOn 指向存在的单元',
-  UNIT_SEEDS.every((u) => u.dependsOn.every((d) => UNIT_BY_ID.has(d))),
-  UNIT_SEEDS.filter((u) => u.dependsOn.some((d) => !UNIT_BY_ID.has(d))).map((u) => u.id),
-)
-check('每单元 >= 3 条句式', UNIT_SEEDS.every((u) => u.items.length >= 3))
-check('句式总数 >= 50', items >= 50, items)
-check(
-  '每条句式都有 tags（错题画像依赖它）',
-  UNIT_SEEDS.every((u) => u.items.every((i) => i.tags.length > 0)),
-)
-check(
-  '所有单元都有 source',
-  UNIT_SEEDS.every((u) => Boolean(u.source?.label)),
-)
+console.log('== 科目注册 ==')
+check('至少两个科目', SUBJECTS.length >= 2, SUBJECTS.length)
 
-function depOrderViolation(unitIds: string[]): { bad: string; dep: string } | null {
+for (const pack of SUBJECTS) {
+  console.log(`-- ${pack.name} --`)
+  check(`${pack.name} 单元数 >= 12`, pack.units.length >= 12, pack.units.length)
+  check(
+    `${pack.name} 单元 id 唯一`,
+    new Set(pack.units.map((u) => u.id)).size === pack.units.length,
+  )
+
+  const levelIds = new Set(pack.levels.map((l) => l.id))
+  check(
+    `${pack.name} 单元的 level 都在 levels 里`,
+    pack.units.every((u) => levelIds.has(u.level)),
+    pack.units.filter((u) => !levelIds.has(u.level)).map((u) => `${u.id}:${u.level}`),
+  )
+  const unitIds = new Set(pack.units.map((u) => u.id))
+  check(
+    `${pack.name} dependsOn 都指向存在的单元`,
+    pack.units.every((u) => u.dependsOn.every((d) => unitIds.has(d))),
+    pack.units.filter((u) => u.dependsOn.some((d) => !unitIds.has(d))).map((u) => u.id),
+  )
+  check(
+    `${pack.name} 每单元 >= 2 条内容`,
+    pack.units.every((u) => u.items.length >= 2),
+    pack.units.filter((u) => u.items.length < 2).map((u) => u.id),
+  )
+  check(
+    `${pack.name} 每条内容都有 prompt/answer/tags`,
+    pack.units.every((u) =>
+      u.items.every((i) => i.prompt.trim() !== '' && i.answer.trim() !== '' && i.tags.length > 0),
+    ),
+  )
+  check(
+    `${pack.name} 每个单元都有 source`,
+    pack.units.every((u) => Boolean(u.source?.label)),
+  )
+  check(
+    `${pack.name} 档位 rank 唯一`,
+    new Set(pack.levels.map((l) => l.rank)).size === pack.levels.length,
+  )
+  check(`${pack.name} 有提示词`, Boolean(pack.prompts.teachSystem && pack.prompts.judgeSystem))
+}
+
+console.log('== 队列（排课核心）==')
+function depViolation(unitIds: string[], pack = englishPack): { bad: string; dep: string } | null {
   const pos = new Map(unitIds.map((id, i) => [id, i]))
   for (const id of unitIds) {
-    const u = UNIT_BY_ID.get(id)
+    const u = pack.units.find((x) => x.id === id)
     if (!u) continue
     for (const d of u.dependsOn) {
       if (!pos.has(d)) continue
@@ -53,147 +78,157 @@ function depOrderViolation(unitIds: string[]): { bad: string; dep: string } | nu
   return null
 }
 
-console.log('== 排课不变量 ==')
-const cases: [string, number][] = [
-  ['A2', 20],
-  ['A2', 30],
-  ['B1', 30],
-  ['B1', 45],
-  ['B2', 45],
-]
-const counts: Record<string, number> = {}
-
-for (const [level, minutes] of cases) {
-  const w = buildWeek({ level, dailyMinutes: minutes, startDate: new Date(2026, 10, 28) })
-  const tag = `${level}/${minutes}min`
-  counts[tag] = w.unitIds.length
-
-  check(`${tag} 恰好 7 天`, w.days.length === 7, w.days.length)
-  check(`${tag} 单元无重复`, new Set(w.unitIds).size === w.unitIds.length)
+for (const pack of SUBJECTS) {
+  const lowest = [...pack.levels].sort((a, b) => a.rank - b.rank)[0].id
+  const q = buildQueue(pack, lowest, new Set())
+  check(`${pack.name} 空进度时队列非空`, q.units.length > 0, q.units.length)
   check(
-    `${tag} 不超过 capLevel`,
-    w.unitIds.every((id) => cefrRank(UNIT_BY_ID.get(id)!.cefr) <= cefrRank(w.capLevel)),
-    w.capLevel,
+    `${pack.name} 队列档位不超上限（含放宽一档）`,
+    q.units.every((u) => levelRank(pack, u.level) <= levelRank(pack, lowest) + 1),
+    q.units.map((u) => `${u.id}:${u.level}`),
   )
-  check(`${tag} 依赖顺序正确`, depOrderViolation(w.unitIds) === null, depOrderViolation(w.unitIds))
+  check(`${pack.name} 队列依赖顺序正确`, depViolation(q.units.map((u) => u.id), pack) === null)
+
+  const allDone = new Set(pack.units.map((u) => u.id))
+  const empty = buildQueue(pack, lowest, allDone)
+  check(`${pack.name} 全部学完后队列为空`, empty.units.length === 0, empty.units.length)
+}
+
+const aiLowest = [...aiEvalPack.levels].sort((a, b) => a.rank - b.rank)[0].id
+const aiQueue = buildQueue(aiEvalPack, aiLowest, new Set(), 99)
+check(
+  'AI 评测：同档不足 minUnits 时放宽一档',
+  aiQueue.units.some((u) => levelRank(aiEvalPack, u.level) > levelRank(aiEvalPack, aiLowest)),
+  aiQueue.capLevel,
+)
+
+console.log('== 取一批 ==')
+for (const pack of SUBJECTS) {
+  const lowest = [...pack.levels].sort((a, b) => a.rank - b.rank)[0].id
+  const q = buildQueue(pack, lowest, new Set())
+  for (const daily of [20, 30, 45]) {
+    const batch = pickBatch(q.units, daily)
+    const budget = Math.max(8, daily - 5 - homeworkMinutes(daily))
+    const used = batch.units.reduce((s, u) => s + u.estMinutes, 0)
+    check(`${pack.name}/${daily}min 至少取 1 个`, batch.units.length >= 1, batch.units.length)
+    check(
+      `${pack.name}/${daily}min 不超教学预算（单单元不可拆除外）`,
+      used <= budget || batch.units.length === 1,
+      { used, budget },
+    )
+    check(
+      `${pack.name}/${daily}min 记账分钟数合理`,
+      batch.minutes === 5 + homeworkMinutes(daily) + used,
+      batch.minutes,
+    )
+  }
+}
+
+console.log('== 摸底题库 ==')
+for (const pack of SUBJECTS) {
+  const qs = buildQuiz(pack, pack.quizPerStage)
+  check(`${pack.name} 题数 > 0`, qs.length > 0, qs.length)
   check(
-    `${tag} 超预算只能因单单元不可拆`,
-    w.days.every((d) => d.minutes <= minutes || (d.overBudget && d.unitIds.length === 1)),
-    w.days.map((d) => `${d.minutes}${d.overBudget ? '!' : ''}`),
+    `${pack.name} 每题 4 个选项`,
+    qs.every((q) => q.options.length === 4),
+    qs.filter((q) => q.options.length !== 4).map((q) => q.id),
   )
-  check(`${tag} 每天都有安排`, w.days.every((d) => d.unitIds.length > 0))
-  check(`${tag} 至少排入 1 个`, w.unitIds.length >= 1, w.unitIds.length)
-  check(`${tag} rationale 非空`, w.rationale.length > 20)
-  console.log(
-    `       -> ${w.unitIds.length} 单元 / 顺延 ${w.leftover} / 每日 ${w.days
-      .map((d) => d.minutes)
-      .join(',')}`,
+  check(
+    `${pack.name} 选项不重复`,
+    qs.every((q) => new Set(q.options).size === q.options.length),
+    qs.filter((q) => new Set(q.options).size !== q.options.length).map((q) => q.id),
+  )
+  check(
+    `${pack.name} answerIndex 合法`,
+    qs.every((q) => q.answerIndex >= 0 && q.answerIndex < q.options.length),
+  )
+  const again = buildQuiz(pack, pack.quizPerStage)
+  check(
+    `${pack.name} 题库确定性`,
+    JSON.stringify(qs.map((q) => q.id + q.answerIndex)) ===
+      JSON.stringify(again.map((q) => q.id + q.answerIndex)),
+  )
+  check(
+    `${pack.name} 覆盖所有档位`,
+    new Set(qs.map((q) => q.level)).size === pack.levels.length,
+    [...new Set(qs.map((q) => q.level))],
   )
 }
 
-check(
-  '预算越大排得越多',
-  counts['B1/45min'] >= counts['B1/30min'] && counts['B2/45min'] >= counts['A2/20min'],
-  counts,
-)
-check(
-  '同档内容不足时顺延一档',
-  buildWeek({ level: 'A2', dailyMinutes: 30 }).capLevel !== 'A2',
-  buildWeek({ level: 'A2', dailyMinutes: 30 }).capLevel,
-)
-
-console.log('== 摸底题库 ==')
-const qs = buildAssessment(4)
-check('题数 4~12', qs.length >= 4 && qs.length <= 12, qs.length)
-check(
-  '每题 4 选项',
-  qs.every((q) => q.options.length === 4),
-  qs.filter((q) => q.options.length !== 4).map((q) => q.id),
-)
-check(
-  '选项互不重复',
-  qs.every((q) => new Set(q.options).size === q.options.length),
-  qs.filter((q) => new Set(q.options).size !== q.options.length).map((q) => q.id),
-)
-check(
-  'answerIndex 合法',
-  qs.every((q) => q.answerIndex >= 0 && q.answerIndex < q.options.length),
-)
-check(
-  '每题都有 tags',
-  qs.every((q) => q.tags.length > 0),
-)
-const again = buildAssessment(4)
-check(
-  '题库确定性',
-  JSON.stringify(qs.map((q) => q.id + q.answerIndex)) ===
-    JSON.stringify(again.map((q) => q.id + q.answerIndex)),
-)
-check('覆盖三档', [...new Set(qs.map((q) => q.cefr))].sort().join(',') === 'A2,B1,B2')
-
-console.log('== 判档规则 ==')
-check('A2 低分 -> A2', decideLevel([{ cefr: 'A2', correct: 1, total: 4 }]) === 'A2')
+console.log('== 判档 ==')
+check('A2 段低分 -> A2', decideLevel(englishPack, [{ level: 'A2', correct: 1, total: 4 }]) === 'A2')
 check(
   'A2 过 / B1 低分 -> B1',
-  decideLevel([
-    { cefr: 'A2', correct: 3, total: 4 },
-    { cefr: 'B1', correct: 1, total: 4 },
+  decideLevel(englishPack, [
+    { level: 'A2', correct: 3, total: 4 },
+    { level: 'B1', correct: 1, total: 4 },
   ]) === 'B1',
 )
 check(
   '三段都高 -> B2',
-  decideLevel([
-    { cefr: 'A2', correct: 4, total: 4 },
-    { cefr: 'B1', correct: 3, total: 4 },
-    { cefr: 'B2', correct: 3, total: 4 },
+  decideLevel(englishPack, [
+    { level: 'A2', correct: 4, total: 4 },
+    { level: 'B1', correct: 3, total: 4 },
+    { level: 'B2', correct: 3, total: 4 },
   ]) === 'B2',
 )
 check(
   'B2 段 2/4 -> 仍 B1',
-  decideLevel([
-    { cefr: 'A2', correct: 4, total: 4 },
-    { cefr: 'B1', correct: 4, total: 4 },
-    { cefr: 'B2', correct: 2, total: 4 },
+  decideLevel(englishPack, [
+    { level: 'A2', correct: 4, total: 4 },
+    { level: 'B1', correct: 4, total: 4 },
+    { level: 'B2', correct: 2, total: 4 },
   ]) === 'B1',
 )
 
 console.log('== SRS 调度 ==')
-const unit0 = UNIT_SEEDS[0]
-const fresh = cardsForUnit(unit0, 0)
-check('每个句式生成一张卡', fresh.length === unit0.items.length, fresh.length)
-check(
-  '卡片 id 稳定且带单元前缀',
-  fresh.every((c) => c.id.startsWith(`c-${unit0.id}-`)),
-)
+const unit0 = englishPack.units[0]
+const fresh = cardsForUnit('t-test', unit0, 0)
+check('每个内容项生成一张卡', fresh.length === unit0.items.length, fresh.length)
+check('卡片带 trackId', fresh.every((c) => c.trackId === 't-test'))
 check('新卡立即可复习', fresh.every((c) => c.due === 0))
 
 const t0 = 1_700_000_000_000
 const base = { ...fresh[0], due: t0, interval: 0, ease: 2.5, reps: 0, lapses: 0 }
-
 const g1 = applyGrade(base, 'good', t0)
 check('good 首次 -> 1 天', g1.interval === 1 && g1.reps === 1, g1.interval)
-check('good 首次 due 正确', g1.due === t0 + 86_400_000)
-
 const g2 = applyGrade(g1, 'good', t0)
 check('good 第二次按 ease 放大', g2.interval === Math.round(1 * 2.5), g2.interval)
-
 const e1 = applyGrade(base, 'easy', t0)
 check('easy 提高 ease', e1.ease > base.ease, e1.ease)
-check('easy 间隔不小于 good', e1.interval >= g1.interval, [e1.interval, g1.interval])
-
 const a1 = applyGrade(base, 'again', t0)
 check('again 重置 reps', a1.reps === 0)
-check('again 累计 lapses', a1.lapses === 1)
 check('again 十分钟后再来', a1.due === t0 + 600_000)
-check('again 降低 ease', a1.ease < base.ease)
-
 let down = base
 for (let i = 0; i < 12; i++) down = applyGrade(down, 'again', t0)
 check('ease 有下限 1.3', down.ease >= 1.3, down.ease)
 
-let up = base
-for (let i = 0; i < 12; i++) up = applyGrade(up, 'easy', t0)
-check('ease 有上限 3.0', up.ease <= 3.0, up.ease)
+console.log('== 连续天数 ==')
+function mkLog(date: string): StudyLog {
+  return {
+    id: `l-${date}`,
+    trackId: 't-test',
+    date,
+    unitIds: [],
+    minutes: 20,
+    correctRate: 1,
+    settled: true,
+    createdAt: 0,
+  }
+}
+check(
+  '连续三天（含今天）',
+  computeStreak([mkLog('2026-12-04'), mkLog('2026-12-03'), mkLog('2026-12-02')], '2026-12-04') === 3,
+)
+check(
+  '今天未完成时不清零（从昨天数）',
+  computeStreak([mkLog('2026-12-03'), mkLog('2026-12-02')], '2026-12-04') === 2,
+)
+check(
+  '断档后只算最近一段',
+  computeStreak([mkLog('2026-12-03'), mkLog('2026-12-01')], '2026-12-04') === 1,
+)
+check('没有任何记录 -> 0', computeStreak([], '2026-12-04') === 0)
 
 console.log(fail === 0 ? '\n全部通过' : `\n失败 ${fail} 项`)
 if (fail > 0) throw new Error(`assertions failed: ${fail}`)

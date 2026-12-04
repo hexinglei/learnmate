@@ -2,27 +2,12 @@ import Dexie, { type Table } from 'dexie'
 
 /* ─────────── 类型 ─────────── */
 
-export type GoalKind = 'exam' | 'work_daily' | 'travel' | 'general'
 export type PersonaLevel = 0 | 1 | 2
 
-export interface Profile {
-  id: string // 单例 'me'
-  goalKind: GoalKind
-  goalText: string
-  deadline?: string
-  acceptance?: string
-  dailyMinutes: number
-  cefrSelf?: string
-  cefrMeasured?: string
-  cefrCurrent?: string
-  personaLevel: PersonaLevel
-  profileNote?: string // 滚动档案摘要
-  createdAt: number
-  updatedAt: number
-}
+export type QuestionType = 'choice' | 'fill' | 'translate' | 'rewrite' | 'reply' | 'task'
 
 export interface Settings {
-  id: string // 单例 'main'
+  id: string // 单例 'main'，全局共享
   apiBase: string
   apiKey: string
   teachModel: string
@@ -32,19 +17,58 @@ export interface Settings {
   backupRemindDays: number
 }
 
-export interface Unit {
+/** 一条学习线 = 一个科目 + 一套目标。可多条并行。 */
+export interface Track {
   id: string
-  domain: 'grammar' | 'scene' | 'phrase' | 'listening'
-  title: string
-  cefr: string
-  dependsOn: string[]
-  estMinutes: number
-  source: { label: string; url?: string }
-  content?: string // markdown 讲义
+  subjectId: string
+  goalKind: string
+  goalText: string
+  acceptance?: string
+  deadline?: string
+  dailyMinutes: number
+  personaLevel: PersonaLevel
+  levelMeasured?: string
+  levelCurrent?: string
+  status: 'active' | 'paused' | 'done'
+  createdAt: number
+  updatedAt: number
+}
+
+/** 单元进度：队列游标的唯一依据，不再按日期排期 */
+export interface UnitProgress {
+  id: string // `${trackId}:${unitId}`
+  trackId: string
+  unitId: string
+  status: 'pending' | 'done'
+  doneAt?: number
+  minutesSpent?: number
+}
+
+/** 学习记录：只记录发生了什么，不决定该学什么 */
+export interface StudyLog {
+  id: string
+  trackId: string
+  date: string // YYYY-MM-DD
+  unitIds: string[]
+  minutes: number
+  correctRate: number
+  settled: boolean
+  createdAt: number
+}
+
+export interface Plan {
+  id: string // = trackId（每条线一份活跃队列）
+  trackId: string
+  unitIds: string[]
+  rationale: string
+  capLevel: string
+  status: 'active' | 'replaced'
+  createdAt: number
 }
 
 export interface Card {
   id: string
+  trackId: string
   unitId: string
   front: string
   back: string
@@ -57,29 +81,9 @@ export interface Card {
   lapses: number
 }
 
-export interface Plan {
-  id: string
-  weekStart: string // YYYY-MM-DD
-  unitIds: string[]
-  rationale?: string
-  status: 'active' | 'done' | 'replaced'
-}
-
-export type SessionPhase = 'review' | 'teach' | 'homework' | 'settle'
-
-export interface Session {
-  id: string
-  date: string
-  phase: SessionPhase
-  unitIds: string[]
-  status: 'pending' | 'done' | 'skipped'
-  minutes?: number
-}
-
-export type QuestionType = 'fill' | 'choice' | 'translate' | 'rewrite' | 'reply'
-
 export interface Attempt {
   id: string
+  trackId: string
   date: string
   unitId: string
   cardId?: string
@@ -93,7 +97,10 @@ export interface Attempt {
   refAnswer?: string
 }
 
+/** 键 `${trackId}::${tag}`，错题画像按学习线隔离 */
 export interface ErrorStat {
+  key: string
+  trackId: string
   tag: string
   count: number
   lastAt: number
@@ -108,30 +115,23 @@ export interface Message {
   savedAsCardId?: string
 }
 
-export interface LedgerEntry {
-  date: string
-  status: 'done' | 'partial' | 'missed'
-  debtMinutes: number
-  streak: number
-}
-
 /* ─────────── DB ─────────── */
 
 export class LearnMateDB extends Dexie {
-  profile!: Table<Profile, string>
-  settings!: Table<Settings, string>
-  units!: Table<Unit, string>
-  cards!: Table<Card, string>
+  tracks!: Table<Track, string>
+  unitProgress!: Table<UnitProgress, string>
+  studyLogs!: Table<StudyLog, string>
   plans!: Table<Plan, string>
-  sessions!: Table<Session, string>
+  cards!: Table<Card, string>
   attempts!: Table<Attempt, string>
   errorStats!: Table<ErrorStat, string>
   messages!: Table<Message, string>
-  ledger!: Table<LedgerEntry, string>
+  settings!: Table<Settings, string>
   kv!: Table<{ key: string; value: unknown }, string>
 
   constructor() {
     super('learnmate')
+
     this.version(1).stores({
       profile: 'id',
       settings: 'id',
@@ -145,13 +145,99 @@ export class LearnMateDB extends Dexie {
       ledger: 'date',
       kv: 'key',
     })
+
+    this.version(2)
+      .stores({
+        tracks: 'id, subjectId, status',
+        unitProgress: 'id, trackId, unitId, status',
+        studyLogs: 'id, trackId, date',
+        plans: 'id, trackId, status',
+        cards: 'id, trackId, unitId, due',
+        attempts: 'id, trackId, date, unitId, *errorTags',
+        errorStats: 'key, trackId, tag',
+        settings: 'id',
+        messages: 'id, createdAt',
+        kv: 'key',
+        // 旧表保留（不再使用，但不删以免丢数据）
+        profile: 'id',
+        units: 'id',
+        sessions: 'id, date',
+        ledger: 'date',
+      })
+      .upgrade(async (tx) => {
+        const trackId = 't-english'
+        const now = Date.now()
+
+        const profile = await tx.table('profile').get('me')
+        if (profile) {
+          await tx.table('tracks').put({
+            id: trackId,
+            subjectId: 'english',
+            goalKind: profile.goalKind ?? 'work_daily',
+            goalText: profile.goalText ?? '英语',
+            acceptance: profile.acceptance,
+            deadline: profile.deadline,
+            dailyMinutes: profile.dailyMinutes ?? 30,
+            personaLevel: profile.personaLevel ?? 1,
+            levelMeasured: profile.cefrMeasured,
+            levelCurrent: profile.cefrCurrent,
+            status: 'active',
+            createdAt: profile.createdAt ?? now,
+            updatedAt: profile.updatedAt ?? now,
+          })
+        }
+
+        for (const c of await tx.table('cards').toArray()) {
+          if (!c.trackId) await tx.table('cards').put({ ...c, trackId })
+        }
+
+        for (const s of await tx.table('sessions').toArray()) {
+          if (s.status !== 'done') continue
+          for (const uid of s.unitIds ?? []) {
+            await tx.table('unitProgress').put({
+              id: `${trackId}:${uid}`,
+              trackId,
+              unitId: uid,
+              status: 'done',
+              doneAt: now,
+            })
+          }
+        }
+
+        for (const pl of await tx.table('plans').toArray()) {
+          await tx.table('plans').put({
+            id: trackId,
+            trackId,
+            unitIds: pl.unitIds ?? [],
+            rationale: pl.rationale ?? '',
+            capLevel: profile?.cefrMeasured ?? 'B1',
+            status: 'active',
+            createdAt: now,
+          })
+        }
+
+        for (const a of await tx.table('attempts').toArray()) {
+          if (!a.trackId) await tx.table('attempts').put({ ...a, trackId })
+        }
+
+        for (const e of await tx.table('errorStats').toArray()) {
+          if (!e.tag) continue
+          await tx.table('errorStats').put({
+            key: `${trackId}::${e.tag}`,
+            trackId,
+            tag: e.tag,
+            count: e.count ?? 0,
+            lastAt: e.lastAt ?? now,
+            sampleAttemptIds: e.sampleAttemptIds ?? [],
+          })
+        }
+      })
   }
 }
 
 export const db = new LearnMateDB()
 
 export const SETTINGS_ID = 'main'
-export const PROFILE_ID = 'me'
 
 export const DEFAULT_SETTINGS: Settings = {
   id: SETTINGS_ID,
@@ -162,6 +248,26 @@ export const DEFAULT_SETTINGS: Settings = {
   planModel: 'deepseek-flash',
   backupRemindDays: 7,
 }
+
+export function newId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+export function todayKey(d = new Date()): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+export function shiftDay(dateKey: string, delta: number): string {
+  const [y, m, d] = dateKey.split('-').map(Number)
+  const dt = new Date(y, m - 1, d)
+  dt.setDate(dt.getDate() + delta)
+  return todayKey(dt)
+}
+
+/* ─────────── 设置（全局） ─────────── */
 
 export async function getSettings(): Promise<Settings> {
   const existing = await db.settings.get(SETTINGS_ID)
@@ -175,30 +281,32 @@ export async function saveSettings(patch: Partial<Settings>): Promise<void> {
   await db.settings.put({ ...base, ...patch, id: SETTINGS_ID })
 }
 
-export async function getProfile(): Promise<Profile | undefined> {
-  return db.profile.get(PROFILE_ID)
+/* ─────────── 学习线 ─────────── */
+
+export async function activeTracks(): Promise<Track[]> {
+  const all = await db.tracks.toArray()
+  return all.filter((t) => t.status === 'active').sort((a, b) => a.createdAt - b.createdAt)
 }
 
-export async function putProfile(patch: Partial<Profile>): Promise<Profile> {
+export async function getTrack(id: string): Promise<Track | undefined> {
+  return db.tracks.get(id)
+}
+
+export async function putTrack(patch: Partial<Track> & { id: string }): Promise<Track> {
   const now = Date.now()
-  const existing = await getProfile()
-  const base: Profile = existing ?? {
-    id: PROFILE_ID,
+  const existing = await db.tracks.get(patch.id)
+  const base: Track = existing ?? {
+    id: patch.id,
+    subjectId: 'english',
     goalKind: 'work_daily',
     goalText: '',
     dailyMinutes: 30,
     personaLevel: 1,
+    status: 'active',
     createdAt: now,
     updatedAt: now,
   }
-  const next: Profile = { ...base, ...patch, id: PROFILE_ID, updatedAt: now }
-  await db.profile.put(next)
+  const next: Track = { ...base, ...patch, updatedAt: now }
+  await db.tracks.put(next)
   return next
-}
-
-export function todayKey(d = new Date()): string {
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
 }

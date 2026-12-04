@@ -1,35 +1,27 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   db,
-  getProfile,
   getSettings,
+  getTrack,
+  newId,
   todayKey,
   type Attempt,
   type Card,
-  type Profile,
   type QuestionType,
   type Settings,
+  type Track,
 } from '../lib/db'
-import { UNIT_BY_ID, type UnitSeed } from '../content/units'
+import { batchForTrack, logStudy, markUnitsDone, type TrackBatch } from '../lib/daily'
 import { dueCards, ensureCards, gradeCard, type Grade } from '../lib/srs'
-import { newId, recordAttempts, topErrorTags } from '../lib/progress'
+import { recordAttempts, topErrorTags } from '../lib/progress'
 import { LLMError, chatOnce, streamChat, type LLMConfig } from '../lib/llm/client'
 import { parseJsonLoose } from '../lib/llm/parse'
-import {
-  HOMEWORK_SYSTEM,
-  JUDGE_SYSTEM,
-  TEACH_SYSTEM,
-  homeworkUser,
-  judgeUser,
-  settleUser,
-  teachUser,
-  type SettleFacts,
-} from '../lib/llm/prompts'
+import type { PromptContext, SubjectPack, UnitSeed } from '../subjects/types'
 
-type Stage = 'loading' | 'empty' | 'nokey' | 'review' | 'teach' | 'homework' | 'settle' | 'done'
+type Stage = 'loading' | 'empty' | 'nokey' | 'review' | 'teach' | 'homework' | 'settle'
 
 interface HwQuestion {
   id: string
@@ -56,12 +48,6 @@ const VERDICT_LABEL: Record<HwResult['verdict'], string> = {
   bad: '错',
 }
 
-function prevDayKey(): string {
-  const d = new Date()
-  d.setDate(d.getDate() - 1)
-  return todayKey(d)
-}
-
 function normalize(s: string): string {
   return s
     .toLowerCase()
@@ -79,16 +65,18 @@ function fallbackLine(level: number, rate: number, streak: number): string {
   if (level === 1) {
     return good ? `行吧，${pct}%，没给我丢人。连续 ${streak} 天了。` : `就这？${pct}%。错的我都记着了。`
   }
-  return good ? `完成。保持。` : `正确率 ${pct}%，不合格，明天重做。`
+  return good ? '完成。保持。' : `正确率 ${pct}%，不合格，明天重做。`
 }
 
 export default function Lesson() {
+  const { trackId = '' } = useParams()
   const nav = useNavigate()
 
-  const [stage, setStage] = useState<Stage>('loading')
-  const [profile, setProfile] = useState<Profile | null>(null)
+  const [track, setTrack] = useState<Track | null>(null)
+  const [pack, setPack] = useState<SubjectPack | null>(null)
   const [settings, setSettings] = useState<Settings | null>(null)
-  const [units, setUnits] = useState<UnitSeed[]>([])
+  const [batch, setBatch] = useState<TrackBatch | null>(null)
+  const [stage, setStage] = useState<Stage>('loading')
   const [err, setErr] = useState('')
 
   const [queue, setQueue] = useState<Card[]>([])
@@ -105,24 +93,32 @@ export default function Lesson() {
   const [judging, setJudging] = useState(false)
 
   const [settleLine, setSettleLine] = useState('')
+  const [rate, setRate] = useState(0)
+  const [busy, setBusy] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
 
   const cfg = (s: Settings): LLMConfig => ({ apiBase: s.apiBase, apiKey: s.apiKey })
 
-  /* ─────────── 教学 ─────────── */
+  const ctxOf = (t: Track, weak: string[]): PromptContext => ({
+    goalText: t.goalText,
+    dailyMinutes: t.dailyMinutes,
+    level: t.levelMeasured ?? '',
+    weakTags: weak,
+    personaLevel: t.personaLevel,
+  })
 
-  async function startTeach(unit: UnitSeed, p: Profile, s: Settings) {
+  async function startTeach(t: Track, p: SubjectPack, s: Settings, unit: UnitSeed) {
     setStage('teach')
     setTeachText('')
     setErr('')
-    const key = `lesson:${unit.id}:${todayKey()}`
+    const key = `lesson:${t.id}:${unit.id}:${todayKey()}`
     const cached = await db.kv.get(key)
     if (cached && typeof cached.value === 'string') {
       setTeachText(cached.value)
       return
     }
 
-    const weak = (await topErrorTags(5)).map((e) => e.tag)
+    const weak = (await topErrorTags(t.id, 5)).map((e) => e.tag)
     setStreaming(true)
     const ctrl = new AbortController()
     abortRef.current = ctrl
@@ -131,26 +127,30 @@ export default function Lesson() {
       for await (const d of streamChat(
         cfg(s),
         [
-          { role: 'system', content: TEACH_SYSTEM },
-          { role: 'user', content: teachUser(unit, p, weak) },
+          { role: 'system', content: p.prompts.teachSystem },
+          { role: 'user', content: p.prompts.teachUser(unit, ctxOf(t, weak)) },
         ],
-        { model: s.teachModel, thinking: false, temperature: 0.6, maxTokens: 2400, signal: ctrl.signal },
+        {
+          model: s.teachModel,
+          thinking: false,
+          temperature: 0.6,
+          maxTokens: 2400,
+          signal: ctrl.signal,
+        },
       )) {
         acc += d.content
         setTeachText(acc)
       }
       if (acc.trim()) await db.kv.put({ key, value: acc })
     } catch (e) {
-      setErr(e instanceof LLMError ? `${e.message}` : String(e))
+      setErr(e instanceof LLMError ? e.message : String(e))
     } finally {
       setStreaming(false)
       abortRef.current = null
     }
   }
 
-  /* ─────────── 作业 ─────────── */
-
-  async function genHomework(list: UnitSeed[], p: Profile, s: Settings) {
+  async function genHomework(t: Track, p: SubjectPack, s: Settings, units: UnitSeed[]) {
     setStage('homework')
     setErr('')
     setQuestions([])
@@ -158,12 +158,12 @@ export default function Lesson() {
     setResults({})
     setJudging(true)
     try {
-      const weak = (await topErrorTags(5)).map((e) => e.tag)
+      const weak = (await topErrorTags(t.id, 5)).map((e) => e.tag)
       const r = await chatOnce(
         cfg(s),
         [
-          { role: 'system', content: HOMEWORK_SYSTEM },
-          { role: 'user', content: homeworkUser(list, weak, 6) },
+          { role: 'system', content: p.prompts.homeworkSystem },
+          { role: 'user', content: p.prompts.homeworkUser(units, ctxOf(t, weak), 6) },
         ],
         { model: s.judgeModel, thinking: false, json: true, temperature: 0.3, maxTokens: 2600 },
       )
@@ -179,7 +179,7 @@ export default function Lesson() {
     }
   }
 
-  async function submitHomework(list: UnitSeed[], p: Profile, s: Settings) {
+  async function submitHomework(t: Track, p: SubjectPack, s: Settings, units: UnitSeed[]) {
     setErr('')
     setJudging(true)
     const local: Record<string, HwResult> = {}
@@ -188,8 +188,7 @@ export default function Lesson() {
     for (const q of questions) {
       const raw = answers[q.id] ?? ''
       if (q.type === 'choice') {
-        const picked = Number(raw)
-        const ok = picked === q.answerIndex
+        const ok = Number(raw) === q.answerIndex
         local[q.id] = {
           id: q.id,
           verdict: ok ? 'ok' : 'bad',
@@ -219,10 +218,10 @@ export default function Lesson() {
         const r = await chatOnce(
           cfg(s),
           [
-            { role: 'system', content: JUDGE_SYSTEM },
+            { role: 'system', content: p.prompts.judgeSystem },
             {
               role: 'user',
-              content: judgeUser(
+              content: p.prompts.judgeUser(
                 open.map((q) => ({
                   id: q.id,
                   type: q.type,
@@ -256,14 +255,13 @@ export default function Lesson() {
     setResults(local)
     setJudging(false)
 
-    // 落库：作答 + 错题画像
-    const date = todayKey()
     const attempts: Attempt[] = questions.map((q) => {
       const r = local[q.id]
       return {
         id: newId('a'),
-        date,
-        unitId: list[0]?.id ?? 'unknown',
+        trackId: t.id,
+        date: todayKey(),
+        unitId: units[0]?.id ?? 'unknown',
         type: q.type,
         prompt: q.prompt,
         answer: answers[q.id] ?? '',
@@ -275,113 +273,120 @@ export default function Lesson() {
       }
     })
     await recordAttempts(attempts)
-
-    await doSettle(list, local, p, s)
+    await settle(t, p, s, units, local)
   }
 
-  /* ─────────── 结算 ─────────── */
-
-  async function doSettle(
-    list: UnitSeed[],
-    judged: Record<string, HwResult>,
-    p: Profile,
+  async function settle(
+    t: Track,
+    p: SubjectPack,
     s: Settings,
+    units: UnitSeed[],
+    judged: Record<string, HwResult>,
   ) {
     const vals = Object.values(judged)
-    const correctRate =
-      vals.length > 0 ? vals.reduce((a, b) => a + b.score, 0) / vals.length : 0
+    const correctRate = vals.length > 0 ? vals.reduce((a, b) => a + b.score, 0) / vals.length : 0
 
-    const today = todayKey()
-    const prev = await db.ledger.get(prevDayKey())
-    const missed = prev ? prev.status !== 'done' : false
-    const baseStreak = prev?.status === 'done' ? prev.streak : 0
-    const streak = baseStreak + 1
-    const debtMinutes = Math.max(
-      0,
-      (prev?.debtMinutes ?? 0) + (missed ? p.dailyMinutes : 0),
+    const spent = units.reduce((sum, u) => sum + u.estMinutes, 0)
+    await markUnitsDone(
+      t.id,
+      units.map((u) => u.id),
+      spent,
     )
+    await logStudy({ track: t, unitIds: units.map((u) => u.id), minutes: spent, correctRate })
 
-    await db.ledger.put({ date: today, status: 'done', debtMinutes, streak })
-    const sid = `${today}-teach`
-    const session = await db.sessions.get(sid)
-    if (session) await db.sessions.put({ ...session, status: 'done' })
+    const fresh = await batchForTrack(t)
+    if (fresh) setBatch(fresh)
 
-    setSettleLine(fallbackLine(p.personaLevel, correctRate, streak))
+    const streak = fresh?.streak ?? 0
+    setRate(correctRate)
+    setSettleLine(fallbackLine(t.personaLevel, correctRate, streak))
     setStage('settle')
-
-    const facts: SettleFacts = {
-      doneUnits: list.length,
-      totalUnits: list.length,
-      correctRate,
-      streak,
-      debtMinutes,
-      missedYesterday: missed,
-    }
 
     try {
       const r = await chatOnce(
         cfg(s),
         [
           { role: 'system', content: '你只说一句话，不要任何前缀。' },
-          { role: 'user', content: settleUser(facts, p) },
+          {
+            role: 'user',
+            content: p.prompts.settleUser(
+              {
+                doneUnits: units.length,
+                correctRate,
+                streak,
+                debtMinutes: fresh?.debtMinutes ?? 0,
+              },
+              p.prompts.persona(t.personaLevel),
+            ),
+          },
         ],
         { model: s.teachModel, thinking: false, temperature: 0.9, maxTokens: 120 },
       )
       const line = r.content.trim().replace(/^["'「]|["'」]$/g, '')
       if (line) setSettleLine(line)
     } catch {
-      /* 保留本地兜底文案 */
+      /* 保留本地兜底 */
     }
   }
 
-  /* ─────────── 初始化 ─────────── */
+  async function startBatch(t: Track, p: SubjectPack, s: Settings) {
+    setErr('')
+    setQuestions([])
+    setAnswers({})
+    setResults({})
+    setTeachIdx(0)
+    setTeachText('')
+    const b = await batchForTrack(t)
+    setBatch(b)
+    if (!b || b.units.length === 0) {
+      setStage('empty')
+      return
+    }
+    await ensureCards(
+      t.id,
+      b.units.map((u) => u.id),
+      p,
+    )
+    const due = await dueCards(t.id, Date.now(), 12)
+    if (due.length > 0) {
+      setQueue(due)
+      setQIdx(0)
+      setRevealed(false)
+      setStage('review')
+    } else {
+      void startTeach(t, p, s, b.units[0])
+    }
+  }
 
   useEffect(() => {
     void (async () => {
-      const p = await getProfile()
+      const t = await getTrack(trackId)
+      if (!t) {
+        nav('/', { replace: true })
+        return
+      }
+      setTrack(t)
+      const { getSubject } = await import('../subjects')
+      const p = getSubject(t.subjectId)
       if (!p) {
         nav('/', { replace: true })
         return
       }
-      if (!p.cefrMeasured) {
-        nav('/assess', { replace: true })
-        return
-      }
-      setProfile(p)
+      setPack(p)
       const s = await getSettings()
       setSettings(s)
-
       if (!s.apiKey) {
         setStage('nokey')
         return
       }
-
-      const session = await db.sessions.get(`${todayKey()}-teach`)
-      if (!session || session.unitIds.length === 0) {
-        setStage('empty')
+      if (!t.levelMeasured) {
+        nav(`/assess/${t.id}`, { replace: true })
         return
       }
-
-      const list = session.unitIds
-        .map((id) => UNIT_BY_ID.get(id))
-        .filter((u): u is UnitSeed => Boolean(u))
-      setUnits(list)
-      await ensureCards(session.unitIds)
-
-      const due = await dueCards(Date.now(), 12)
-      if (due.length > 0) {
-        setQueue(due)
-        setStage('review')
-      } else if (list.length > 0) {
-        await startTeach(list[0], p, s)
-      } else {
-        setStage('empty')
-      }
+      await startBatch(t, p, s)
     })()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nav])
-
-  /* ─────────── 渲染 ─────────── */
+  }, [trackId])
 
   if (stage === 'loading') {
     return (
@@ -415,15 +420,24 @@ export default function Lesson() {
     return (
       <main className="screen">
         <div className="topbar">
-          <h1>今日课</h1>
+          <h1>{pack?.name ?? '今日课'}</h1>
         </div>
         <section className="card">
-          <h2>今天没有安排</h2>
-          <p>去「计划」看看本周，或者重建档换个节奏。</p>
+          <h2>这条线学完了</h2>
+          <p style={{ marginBottom: 12 }}>
+            当前档位及以下的所有单元都已完成。可以看进度，或新建一条学习线。
+          </p>
+          <Link to="/setup" className="btn block" style={{ textDecoration: 'none' }}>
+            新建学习线
+          </Link>
         </section>
         <div className="row" style={{ marginTop: 8 }}>
-          <Link to="/plan" className="btn ghost" style={{ textDecoration: 'none' }}>
-            看计划
+          <Link
+            to={`/plan/${track?.id ?? ''}`}
+            className="btn ghost"
+            style={{ textDecoration: 'none' }}
+          >
+            看进度
           </Link>
           <Link to="/" className="btn ghost" style={{ textDecoration: 'none' }}>
             回今日
@@ -433,7 +447,7 @@ export default function Lesson() {
     )
   }
 
-  if (stage === 'review') {
+  if (stage === 'review' && track && pack && settings) {
     const card = queue[qIdx]
     if (!card) {
       return (
@@ -446,14 +460,11 @@ export default function Lesson() {
       await gradeCard(card.id, g)
       setRevealed(false)
       if (qIdx + 1 >= queue.length) {
-        if (profile && settings && units.length > 0) {
-          await startTeach(units[0], profile, settings)
-        }
+        if (batch && batch.units[0]) void startTeach(track, pack, settings, batch.units[0])
       } else {
         setQIdx(qIdx + 1)
       }
     }
-
     return (
       <main className="screen">
         <div className="topbar">
@@ -465,20 +476,22 @@ export default function Lesson() {
         <div className="bar" style={{ marginBottom: 18 }}>
           <i style={{ width: `${((qIdx + 1) / queue.length) * 100}%` }} />
         </div>
-
         <section className="card">
           <p className="hint" style={{ marginBottom: 10 }}>
-            把这句话说成英文
+            先自己想，再翻答案
           </p>
-          <p style={{ fontSize: 18, lineHeight: 1.5 }}>{card.front}</p>
+          <p style={{ fontSize: 17, lineHeight: 1.55 }}>{card.front}</p>
           {revealed && (
             <>
               <p className="reveal">{card.back}</p>
-              {card.note && <p className="hint" style={{ marginTop: 8 }}>{card.note}</p>}
+              {card.note && (
+                <p className="hint" style={{ marginTop: 8 }}>
+                  {card.note}
+                </p>
+              )}
             </>
           )}
         </section>
-
         {!revealed ? (
           <button className="btn block" onClick={() => setRevealed(true)}>
             显示答案
@@ -500,37 +513,33 @@ export default function Lesson() {
     )
   }
 
-  if (stage === 'teach') {
-    const unit = units[teachIdx]
+  if (stage === 'teach' && track && pack && settings && batch) {
+    const unit = batch.units[teachIdx]
     const next = () => {
-      if (!profile || !settings) return
       const ni = teachIdx + 1
-      if (ni < units.length) {
+      if (ni < batch.units.length) {
         setTeachIdx(ni)
-        void startTeach(units[ni], profile, settings)
+        void startTeach(track, pack, settings, batch.units[ni])
       } else {
-        void genHomework(units, profile, settings)
+        void genHomework(track, pack, settings, batch.units)
       }
     }
-
     return (
       <main className="screen">
         <div className="topbar">
           <h1>教学</h1>
           <span className="sub">
-            {teachIdx + 1}/{units.length}
+            {teachIdx + 1}/{batch.units.length}
           </span>
         </div>
-
         {unit && (
           <section className="card">
             <h2>{unit.title}</h2>
             <p className="hint">
-              {unit.domain === 'grammar' ? '语法' : '场景'} · CEFR {unit.cefr} · 约 {unit.estMinutes} 分钟
+              {unit.level} · 约 {unit.estMinutes} 分钟 · {unit.source.label}
             </p>
           </section>
         )}
-
         {err && (
           <section className="card">
             <h2>出错了</h2>
@@ -539,7 +548,7 @@ export default function Lesson() {
               <button
                 className="btn ghost block"
                 onClick={() => {
-                  if (unit && profile && settings) void startTeach(unit, profile, settings)
+                  if (unit) void startTeach(track, pack, settings, unit)
                 }}
               >
                 重试
@@ -547,7 +556,6 @@ export default function Lesson() {
             </div>
           </section>
         )}
-
         {teachText && (
           <section className="card">
             <div className="markdown">
@@ -555,34 +563,27 @@ export default function Lesson() {
             </div>
           </section>
         )}
-
         {streaming && <p className="hint">正在写…</p>}
-
         {!streaming && !err && (
           <button className="btn block" onClick={next} style={{ marginTop: 8 }}>
-            {teachIdx + 1 < units.length ? '下一单元' : '出作业'}
+            {teachIdx + 1 < batch.units.length ? '下一单元' : '出作业'}
           </button>
         )}
       </main>
     )
   }
 
-  if (stage === 'homework') {
+  if (stage === 'homework' && track && pack && settings && batch) {
     const allAnswered =
       questions.length > 0 && questions.every((q) => (answers[q.id] ?? '').trim() !== '')
     const judgedCount = Object.keys(results).length
-
     return (
       <main className="screen">
         <div className="topbar">
           <h1>作业</h1>
-          <span className="sub">
-            {judgedCount > 0 ? '已判分' : `${questions.length || '—'} 题`}
-          </span>
+          <span className="sub">{judgedCount > 0 ? '已判分' : `${questions.length || '—'} 题`}</span>
         </div>
-
         {judging && <p className="hint">正在出题 / 判分…</p>}
-
         {err && (
           <section className="card">
             <h2>出错了</h2>
@@ -590,16 +591,13 @@ export default function Lesson() {
             <div style={{ marginTop: 10 }}>
               <button
                 className="btn ghost block"
-                onClick={() => {
-                  if (profile && settings) void genHomework(units, profile, settings)
-                }}
+                onClick={() => void genHomework(track, pack, settings, batch.units)}
               >
                 重新出题
               </button>
             </div>
           </section>
         )}
-
         {questions.map((q, i) => {
           const r = results[q.id]
           return (
@@ -607,47 +605,43 @@ export default function Lesson() {
               <h2>
                 第 {i + 1} 题
                 {r && (
-                  <span className={`badge ${r.verdict === 'ok' ? 'ok' : r.verdict === 'partial' ? 'warn' : 'bad'}`}>
+                  <span
+                    className={`badge ${
+                      r.verdict === 'ok' ? 'ok' : r.verdict === 'partial' ? 'warn' : 'bad'
+                    }`}
+                  >
                     {VERDICT_LABEL[r.verdict]}
                   </span>
                 )}
               </h2>
               <p style={{ color: 'var(--fg)', marginBottom: 10 }}>{q.prompt}</p>
-
               {q.type === 'choice' && q.options ? (
-                <div>
-                  {q.options.map((opt, oi) => {
-                    const picked = answers[q.id] === String(oi)
-                    const isAnswer = r && oi === q.answerIndex
-                    return (
-                      <button
-                        key={opt}
-                        className={`option ${picked ? 'on' : ''}`}
-                        disabled={judgedCount > 0}
-                        onClick={() => setAnswers({ ...answers, [q.id]: String(oi) })}
-                        style={
-                          isAnswer
-                            ? { borderColor: 'var(--accent-dim)' }
-                            : undefined
-                        }
-                      >
-                        <span className="opt-title" style={{ fontFamily: 'ui-monospace, monospace' }}>
-                          {opt}
-                        </span>
-                      </button>
-                    )
-                  })}
-                </div>
+                q.options.map((opt, oi) => {
+                  const picked = answers[q.id] === String(oi)
+                  const isAnswer = r && oi === q.answerIndex
+                  return (
+                    <button
+                      key={`${opt}-${oi}`}
+                      className={`option ${picked ? 'on' : ''}`}
+                      disabled={judgedCount > 0}
+                      onClick={() => setAnswers({ ...answers, [q.id]: String(oi) })}
+                      style={isAnswer ? { borderColor: 'var(--accent-dim)' } : undefined}
+                    >
+                      <span className="opt-title" style={{ fontSize: 14, lineHeight: 1.5 }}>
+                        {opt}
+                      </span>
+                    </button>
+                  )
+                })
               ) : (
                 <textarea
-                  rows={2}
+                  rows={3}
                   placeholder="写下你的答案"
                   value={answers[q.id] ?? ''}
                   disabled={judgedCount > 0}
                   onChange={(e) => setAnswers({ ...answers, [q.id]: e.target.value })}
                 />
               )}
-
               {r && (
                 <p className="hint" style={{ marginTop: 10 }}>
                   {r.feedback}
@@ -657,19 +651,15 @@ export default function Lesson() {
             </section>
           )
         })}
-
         {questions.length > 0 && judgedCount === 0 && (
           <button
             className="btn block"
             disabled={!allAnswered || judging}
-            onClick={() => {
-              if (profile && settings) void submitHomework(units, profile, settings)
-            }}
+            onClick={() => void submitHomework(track, pack, settings, batch.units)}
           >
             {allAnswered ? '提交判分' : '还有题没答'}
           </button>
         )}
-
         {judgedCount > 0 && (
           <button className="btn block" onClick={() => setStage('settle')}>
             看结算
@@ -683,37 +673,61 @@ export default function Lesson() {
     <main className="screen">
       <div className="topbar">
         <h1>结算</h1>
-        <span className="sub">完成</span>
+        <span className="sub">{pack?.name ?? ''}</span>
       </div>
 
       <section className="card">
-        <p style={{ fontSize: 18, lineHeight: 1.6, color: 'var(--fg)' }}>
-          {settleLine || '…'}
-        </p>
+        <p style={{ fontSize: 18, lineHeight: 1.6, color: 'var(--fg)' }}>{settleLine || '…'}</p>
       </section>
 
       <section className="card">
-        <h2>今天</h2>
+        <h2>这一批</h2>
         <p>
-          完成 {units.length} 个单元 ·
-          {Object.values(results).length > 0
-            ? ` 正确率 ${Math.round(
-                (Object.values(results).reduce((a, b) => a + b.score, 0) /
-                  Object.values(results).length) *
-                  100,
-              )}%`
-            : ' 未判分'}
+          完成 {batch?.units.length ?? 0} 个单元 · 正确率 {Math.round(rate * 100)}%
+        </p>
+        <p className="hint" style={{ marginTop: 6 }}>
+          {batch && batch.remaining > 0
+            ? `队列里还有 ${batch.remaining} 个单元`
+            : '队列已空，这个档位的内容学完了'}
         </p>
       </section>
 
-      <div className="row">
-        <Link to="/" className="btn" style={{ textDecoration: 'none' }}>
-          回今日
-        </Link>
-        <Link to="/plan" className="btn ghost" style={{ textDecoration: 'none' }}>
-          看计划
-        </Link>
-      </div>
+      {batch && batch.units.length > 0 ? (
+        <>
+          <button
+            className="btn block"
+            disabled={busy}
+            onClick={() => {
+              if (!track || !pack || !settings) return
+              setBusy(true)
+              void startBatch(track, pack, settings).finally(() => setBusy(false))
+            }}
+          >
+            {busy ? '准备中…' : '还有余力，继续下一批'}
+          </button>
+          <div className="row" style={{ marginTop: 10 }}>
+            <Link to="/" className="btn ghost" style={{ textDecoration: 'none' }}>
+              今天到这里
+            </Link>
+            <Link
+              to={`/plan/${track?.id ?? ''}`}
+              className="btn ghost"
+              style={{ textDecoration: 'none' }}
+            >
+              看进度
+            </Link>
+          </div>
+        </>
+      ) : (
+        <div className="row">
+          <Link to="/" className="btn" style={{ textDecoration: 'none' }}>
+            回今日
+          </Link>
+          <Link to="/setup" className="btn ghost" style={{ textDecoration: 'none' }}>
+            新建学习线
+          </Link>
+        </div>
+      )}
     </main>
   )
 }
