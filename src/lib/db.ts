@@ -97,11 +97,17 @@ export interface Attempt {
   refAnswer?: string
 }
 
-/** 键 `${trackId}::${tag}`，错题画像按学习线隔离 */
+/**
+ * 错题画像，按学习线隔离。
+ *
+ * ⚠️ 主键必须是 `tag`，值形如 `${trackId}::${label}`。
+ * Dexie 不支持修改已有表的主键（会抛 UpgradeError），所以不能把它改名叫 key。
+ */
 export interface ErrorStat {
-  key: string
-  trackId: string
   tag: string
+  trackId: string
+  /** 原始标签，用于展示 */
+  label: string
   count: number
   lastAt: number
   sampleAttemptIds: string[]
@@ -154,7 +160,7 @@ export class LearnMateDB extends Dexie {
         plans: 'id, trackId, status',
         cards: 'id, trackId, unitId, due',
         attempts: 'id, trackId, date, unitId, *errorTags',
-        errorStats: 'key, trackId, tag',
+        errorStats: 'tag, trackId',
         settings: 'id',
         messages: 'id, createdAt',
         kv: 'key',
@@ -168,8 +174,20 @@ export class LearnMateDB extends Dexie {
         const trackId = 't-english'
         const now = Date.now()
 
-        const profile = await tx.table('profile').get('me')
-        if (profile) {
+        // 每一步单独兜错：任何一步失败都不应该让整个升级事务中止，
+        // 否则数据库打不开，App 会永远卡在「读取中」。
+        const safe = async (label: string, fn: () => Promise<void>) => {
+          try {
+            await fn()
+          } catch (e) {
+            console.warn(`[migrate] ${label} 失败，已跳过`, e)
+          }
+        }
+
+        const profile = await tx.table('profile').get('me').catch(() => undefined)
+
+        await safe('profile -> track', async () => {
+          if (!profile) return
           await tx.table('tracks').put({
             id: trackId,
             subjectId: 'english',
@@ -185,52 +203,65 @@ export class LearnMateDB extends Dexie {
             createdAt: profile.createdAt ?? now,
             updatedAt: profile.updatedAt ?? now,
           })
-        }
+        })
 
-        for (const c of await tx.table('cards').toArray()) {
-          if (!c.trackId) await tx.table('cards').put({ ...c, trackId })
-        }
+        await safe('cards.trackId', async () => {
+          for (const c of await tx.table('cards').toArray()) {
+            if (!c.trackId) await tx.table('cards').put({ ...c, trackId })
+          }
+        })
 
-        for (const s of await tx.table('sessions').toArray()) {
-          if (s.status !== 'done') continue
-          for (const uid of s.unitIds ?? []) {
-            await tx.table('unitProgress').put({
-              id: `${trackId}:${uid}`,
+        await safe('sessions -> unitProgress', async () => {
+          for (const s of await tx.table('sessions').toArray()) {
+            if (s.status !== 'done') continue
+            for (const uid of s.unitIds ?? []) {
+              await tx.table('unitProgress').put({
+                id: `${trackId}:${uid}`,
+                trackId,
+                unitId: uid,
+                status: 'done',
+                doneAt: now,
+              })
+            }
+          }
+        })
+
+        await safe('plans.trackId', async () => {
+          for (const pl of await tx.table('plans').toArray()) {
+            await tx.table('plans').put({
+              id: trackId,
               trackId,
-              unitId: uid,
-              status: 'done',
-              doneAt: now,
+              unitIds: pl.unitIds ?? [],
+              rationale: pl.rationale ?? '',
+              capLevel: profile?.cefrMeasured ?? 'B1',
+              status: 'active',
+              createdAt: now,
             })
           }
-        }
+        })
 
-        for (const pl of await tx.table('plans').toArray()) {
-          await tx.table('plans').put({
-            id: trackId,
-            trackId,
-            unitIds: pl.unitIds ?? [],
-            rationale: pl.rationale ?? '',
-            capLevel: profile?.cefrMeasured ?? 'B1',
-            status: 'active',
-            createdAt: now,
-          })
-        }
+        await safe('attempts.trackId', async () => {
+          for (const a of await tx.table('attempts').toArray()) {
+            if (!a.trackId) await tx.table('attempts').put({ ...a, trackId })
+          }
+        })
 
-        for (const a of await tx.table('attempts').toArray()) {
-          if (!a.trackId) await tx.table('attempts').put({ ...a, trackId })
-        }
-
-        for (const e of await tx.table('errorStats').toArray()) {
-          if (!e.tag) continue
-          await tx.table('errorStats').put({
-            key: `${trackId}::${e.tag}`,
-            trackId,
-            tag: e.tag,
-            count: e.count ?? 0,
-            lastAt: e.lastAt ?? now,
-            sampleAttemptIds: e.sampleAttemptIds ?? [],
-          })
-        }
+        await safe('errorStats 重键', async () => {
+          const olds = await tx.table('errorStats').toArray()
+          await tx.table('errorStats').clear()
+          for (const e of olds) {
+            if (!e.tag) continue
+            // 主键仍叫 tag，值是命名空间化的 key
+            await tx.table('errorStats').put({
+              tag: `${trackId}::${e.tag}`,
+              trackId,
+              label: e.tag,
+              count: e.count ?? 0,
+              lastAt: e.lastAt ?? now,
+              sampleAttemptIds: e.sampleAttemptIds ?? [],
+            })
+          }
+        })
       })
   }
 }

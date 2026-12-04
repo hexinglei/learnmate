@@ -2,18 +2,18 @@ import { db, type Attempt } from './db'
 
 /**
  * 写入作答记录，并把 errorTags 聚合进错题画像。
- * 画像按学习线隔离：键是 `${trackId}::${tag}`，
- * 英语的 tense 和评测的 contamination 不会互相污染。
+ * 画像按学习线隔离：主键 `tag` 的值是 `${trackId}::${label}`。
+ * （主键名必须保持 `tag`——Dexie 不支持修改已有表的主键。）
  */
 export async function recordAttempts(rows: Attempt[]): Promise<void> {
   if (rows.length === 0) return
   await db.attempts.bulkPut(rows)
 
-  const agg = new Map<string, { trackId: string; tag: string; ids: string[] }>()
+  const agg = new Map<string, { trackId: string; label: string; ids: string[] }>()
   for (const r of rows) {
-    for (const tag of r.errorTags) {
-      const key = `${r.trackId}::${tag}`
-      const cur = agg.get(key) ?? { trackId: r.trackId, tag, ids: [] }
+    for (const label of r.errorTags) {
+      const key = `${r.trackId}::${label}`
+      const cur = agg.get(key) ?? { trackId: r.trackId, label, ids: [] }
       cur.ids.push(r.id)
       agg.set(key, cur)
     }
@@ -25,9 +25,9 @@ export async function recordAttempts(rows: Attempt[]): Promise<void> {
     for (const [key, v] of agg) {
       const prev = await db.errorStats.get(key)
       await db.errorStats.put({
-        key,
+        tag: key,
         trackId: v.trackId,
-        tag: v.tag,
+        label: v.label,
         count: (prev?.count ?? 0) + v.ids.length,
         lastAt: now,
         sampleAttemptIds: [...(prev?.sampleAttemptIds ?? []), ...v.ids].slice(-5),
@@ -45,5 +45,5 @@ export async function topErrorTags(
   return all
     .sort((a, b) => b.count - a.count || b.lastAt - a.lastAt)
     .slice(0, n)
-    .map((e) => ({ tag: e.tag, count: e.count }))
+    .map((e) => ({ tag: e.label, count: e.count }))
 }

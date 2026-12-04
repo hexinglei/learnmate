@@ -1,24 +1,40 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { activeTracks } from '../lib/db'
+import { activeTracks, db } from '../lib/db'
 import { batchForTrack, type TrackBatch } from '../lib/daily'
 import { kindLabel, levelLabel } from '../subjects/types'
 import { isStandalone } from '../lib/env'
 
 export default function Today() {
   const [batches, setBatches] = useState<TrackBatch[] | null>(null)
+  const [err, setErr] = useState('')
 
   useEffect(() => {
     void (async () => {
-      const tracks = await activeTracks()
-      const out: TrackBatch[] = []
-      for (const t of tracks) {
-        const b = await batchForTrack(t)
-        if (b) out.push(b)
+      try {
+        const tracks = await activeTracks()
+        const out: TrackBatch[] = []
+        for (const t of tracks) {
+          const b = await batchForTrack(t)
+          if (b) out.push(b)
+        }
+        setBatches(out)
+      } catch (e) {
+        // 关键：失败也要落到一个有出口的状态，不能让页面永远「读取中」
+        setErr(e instanceof Error ? `${e.name}: ${e.message}` : String(e))
+        setBatches([])
       }
-      setBatches(out)
     })()
   }, [])
+
+  const resetDb = async () => {
+    if (!confirm('清空本地数据库？这会删除全部学习记录、卡片与作答，不可撤销。')) return
+    try {
+      await db.delete()
+    } finally {
+      location.reload()
+    }
+  }
 
   const today = new Date().toLocaleDateString('zh-CN', {
     month: 'long',
@@ -33,6 +49,31 @@ export default function Today() {
           <h1>今日</h1>
         </div>
         <p className="hint">读取中…</p>
+      </main>
+    )
+  }
+
+  if (err) {
+    return (
+      <main className="screen">
+        <div className="topbar">
+          <h1>今日</h1>
+        </div>
+        <section className="card">
+          <h2>本地数据库打不开</h2>
+          <p style={{ marginBottom: 10 }}>
+            你的数据可能还在，只是打不开。先试「重试」；还不行再考虑重置（会清空全部记录）。
+          </p>
+          <pre className="raw">{err}</pre>
+          <div className="row" style={{ marginTop: 12 }}>
+            <button className="btn" onClick={() => location.reload()}>
+              重试
+            </button>
+            <button className="btn ghost" onClick={() => void resetDb()}>
+              清空数据库
+            </button>
+          </div>
+        </section>
       </main>
     )
   }
