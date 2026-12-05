@@ -154,6 +154,15 @@ export default function Today() {
                 </Link>
               )}
             </div>
+            <div style={{ marginTop: 8 }}>
+              <Link
+                to={`/review/${t.id}`}
+                className="btn ghost block"
+                style={{ textDecoration: 'none' }}
+              >
+                复盘 / 看解析
+              </Link>
+            </div>
           </section>
         )
       })}

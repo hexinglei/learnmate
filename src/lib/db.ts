@@ -89,12 +89,14 @@ export interface Attempt {
   cardId?: string
   type: QuestionType
   prompt: string
+  /** 学员答案。choice 题存选项文本，便于复盘时直接阅读 */
   answer: string
   score?: number
   verdict?: 'ok' | 'partial' | 'bad'
   errorTags: string[]
   feedback?: string
   refAnswer?: string
+  createdAt?: number
 }
 
 /**

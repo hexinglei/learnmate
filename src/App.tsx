@@ -4,6 +4,7 @@ import Today from './pages/Today'
 import Setup from './pages/Setup'
 import Assess from './pages/Assess'
 import Plan from './pages/Plan'
+import Review from './pages/Review'
 import SelfCheck from './pages/SelfCheck'
 import Me from './pages/Me'
 
@@ -32,6 +33,7 @@ export default function App() {
           <Route path="/setup" element={<Setup />} />
           <Route path="/assess/:trackId" element={<Assess />} />
           <Route path="/plan/:trackId" element={<Plan />} />
+          <Route path="/review/:trackId" element={<Review />} />
           <Route path="/lesson/:trackId" element={<Lesson />} />
           <Route path="/check" element={<SelfCheck />} />
           <Route path="/me" element={<Me />} />

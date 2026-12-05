@@ -257,19 +257,25 @@ export default function Lesson() {
 
     const attempts: Attempt[] = questions.map((q) => {
       const r = local[q.id]
+      const raw = answers[q.id] ?? ''
+      // choice 题存选项文本，复盘时不用再回头查选项表
+      const chosen = q.type === 'choice' ? (q.options?.[Number(raw)] ?? raw) : raw
+      // 尽量把题目归到实际单元：按 tags 命中反查
+      const unit = units.find((u) => u.items.some((it) => q.tags.some((t) => it.tags.includes(t))))
       return {
         id: newId('a'),
         trackId: t.id,
         date: todayKey(),
-        unitId: units[0]?.id ?? 'unknown',
+        unitId: unit?.id ?? units[0]?.id ?? 'unknown',
         type: q.type,
         prompt: q.prompt,
-        answer: answers[q.id] ?? '',
+        answer: chosen,
         score: r?.score ?? 0,
         verdict: r?.verdict ?? 'bad',
         errorTags: r?.errorTags ?? q.tags,
         feedback: r?.feedback,
         refAnswer: r?.refAnswer ?? q.refAnswer,
+        createdAt: Date.now(),
       }
     })
     await recordAttempts(attempts)
@@ -643,10 +649,20 @@ export default function Lesson() {
                 />
               )}
               {r && (
-                <p className="hint" style={{ marginTop: 10 }}>
-                  {r.feedback}
-                  {r.refAnswer && r.verdict !== 'ok' ? ` · 参考：${r.refAnswer}` : ''}
-                </p>
+                <div style={{ marginTop: 12 }}>
+                  {r.feedback && (
+                    <div className="qa">
+                      <span className="qa-label">点评</span>
+                      <span className="qa-note">{r.feedback}</span>
+                    </div>
+                  )}
+                  {r.refAnswer && (
+                    <div className="qa">
+                      <span className="qa-label">参考</span>
+                      <span className="qa-ref">{r.refAnswer}</span>
+                    </div>
+                  )}
+                </div>
               )}
             </section>
           )
@@ -691,6 +707,16 @@ export default function Lesson() {
             : '队列已空，这个档位的内容学完了'}
         </p>
       </section>
+
+      <div style={{ marginBottom: 10 }}>
+        <Link
+          to={`/review/${track?.id ?? ''}`}
+          className="btn ghost block"
+          style={{ textDecoration: 'none' }}
+        >
+          看这一天的解析
+        </Link>
+      </div>
 
       {batch && batch.units.length > 0 ? (
         <>

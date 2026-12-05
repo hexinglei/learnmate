@@ -424,6 +424,52 @@ pre.raw {
   font-weight: 700;
 }
 
+/* ── 复盘：问答对照行 ── */
+
+.qa {
+  display: grid;
+  grid-template-columns: 58px 1fr;
+  gap: 8px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+.qa:first-of-type {
+  border-top: none;
+}
+
+.qa-label {
+  color: var(--fg-faint);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.qa-ok,
+.qa-bad,
+.qa-ref,
+.qa-note {
+  word-break: break-word;
+}
+
+.qa-ok {
+  color: var(--good);
+}
+
+.qa-bad {
+  color: var(--bad);
+}
+
+.qa-ref {
+  color: var(--accent);
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+}
+
+.qa-note {
+  color: var(--fg-dim);
+}
+
 /* ── 复习卡 / 教学正文 ── */
 
 .reveal {
